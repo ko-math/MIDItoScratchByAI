@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#171923">
+<title>ScratchDAW MIDI変換</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#11131a;color:#f3f4f6;font:16px system-ui,-apple-system,sans-serif}
+main{max-width:760px;margin:0 auto;padding:28px 18px 60px}h1{font-size:25px;margin:0 0 8px}.sub{color:#aeb4c2;line-height:1.6}
+.box{background:#1c202b;border:1px solid #343a49;border-radius:16px;padding:20px;margin-top:20px}
+input[type=file]{display:block;width:100%;padding:16px;background:#252b38;border-radius:10px;color:#fff}
+button,.download{display:block;width:100%;border:0;border-radius:10px;padding:15px;margin-top:12px;background:#4f8cff;color:#fff;font-weight:700;text-align:center;text-decoration:none;font-size:16px}
+button:disabled{opacity:.45}.muted{color:#aeb4c2;font-size:13px}.status{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+details{margin-top:14px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:320px;overflow:auto;background:#11131a;padding:12px;border-radius:8px}
+.good{color:#80e0a5}.bad{color:#ff9292}
+</style>
+</head>
+<body>
+<main>
+<h1>ScratchDAW MIDI変換</h1>
+<p class="sub">MIDIファイルをノーツTXTとBPM TXTに変換します。解析はこの端末内で行い、ファイルを外部へ送信しません。</p>
+<section class="box">
+<label for="midi"><b>MIDIファイルを選択</b></label>
+<input id="midi" type="file" accept=".mid,.midi,audio/midi,audio/x-midi">
+<button id="run" disabled>変換する</button>
+<p id="status" class="status muted">MIDIファイルを選択してください。</p>
+<div id="downloads"></div>
+<div id="previews"></div>
+</section>
+<p class="muted">対応：Format 0 / 1、PPQ形式。SMPTE形式とFormat 2は非対応です。ノートの未終了イベントは長さ0として出力します。</p>
+</main>
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const fileInput=$('midi'), run=$('run'), status=$('status');
+let selected=null;
+fileInput.addEventListener('change',()=>{selected=fileInput.files?.[0]||null;run.disabled=!selected;$('downloads').replaceChildren();$('previews').replaceChildren();status.textContent=selected?`選択中: ${selected.name} (${selected.size.toLocaleString()} bytes)`:'MIDIファイルを選択してください。';});
+const yieldUI=()=>new Promise(r=>setTimeout(r,0));
+async function parseMIDI(file, progress){
+ const b=new Uint8Array(await file.arrayBuffer());
+ const str=(p,n)=>String.fromCharCode(...b.subarray(p,p+n));
+ const u32=p=>{if(p+4>b.length)throw Error('チャンクヘッダー不足');return b[p]*16777216+b[p+1]*65536+b[p+2]*256+b[p+3];};
+ const vlq=(s,end)=>{let v=0;for(let i=0;i<4;i++){if(s.p>=end)throw Error('VLQ読み取り中にトラック末尾');const x=b[s.p++];v=v*128+(x&127);if(!(x&128))return v;}throw Error('不正なVLQ');};
+ let h=-1;for(let i=0;i<=b.length-4;i++){if(str(i,4)==='MThd'){h=i;break;}}
+ if(h<0)throw Error('MIDIヘッダーがありません');
+ const base=h+8,hl=u32(h+4);if(hl<6||base+hl>b.length)throw Error('MIDIヘッダーの長さが不正です');
+ const format=b[base]*256+b[base+1],nt=b[base+2]*256+b[base+3],division=b[base+4]*256+b[base+5];
+ if(format>1)throw Error('Format 2 MIDIには対応していません');if(!nt)throw Error('トラックがありません');if(!division||(division&0x8000))throw Error('SMPTE形式には対応していません');
+ const ppq=division;let pos=base+hl,events=[],found=0,seq=0,parsed=0;
+ while(pos+8<=b.length&&found<nt){
+  const id=str(pos,4),len=u32(pos+4),start=pos+8,end=start+len;if(end>b.length||end<start)throw Error('チャンク長が不正です');pos=end;if(id!=='MTrk')continue;
+  const ti=found++,s={p:start};let tick=0,rs=0;
+  while(s.p<end){
+   tick+=vlq(s,end);if(s.p>=end)throw Error('イベントステータス不足');
+   let st=b[s.p++];if(st<128){s.p--;if(!rs)throw Error('ランニングステータスが不正です');st=rs;}else if(st<240)rs=st;
+   if(st===255){
+    if(s.p>=end)throw Error('メタイベント種別不足');const type=b[s.p++],n=vlq(s,end);if(s.p+n>end)throw Error('メタイベント長が不正です');
+    if(type===81&&n===3){const tempo=b[s.p]*65536+b[s.p+1]*256+b[s.p+2];if(!tempo)throw Error('テンポ値が不正です');events.push({tick,seq:seq++,type:'tempo',tempo});}
+    s.p+=n;
+   }else if(st===240||st===247){const n=vlq(s,end);if(s.p+n>end)throw Error('SysEx長が不正です');s.p+=n;rs=0;}
+   else if(st>=240){const n=st===242?2:(st===241||st===243?1:0);if(s.p+n>end)throw Error('システムイベントが不正です');s.p+=n;rs=0;}
+   else{
+    const cmd=st>>4,ch=st&15;
+    if(cmd===8||cmd===9){if(s.p+2>end)throw Error('ノートイベントのデータ不足');const note=b[s.p++],vel=b[s.p++];events.push({tick,ti,seq:seq++,ch,note,vel,on:cmd===9&&vel>0});}
+    else if(cmd===10||cmd===11||cmd===14){if(s.p+2>end)throw Error('イベントデータ不足');s.p+=2;}
+    else if(cmd===12||cmd===13){if(s.p+1>end)throw Error('イベントデータ不足');s.p++;}
+    else throw Error('不明なイベントです: '+cmd);
+   }
+   parsed++;if(parsed%8192===0){await progress(`MIDI解析中... ${parsed.toLocaleString()} イベント`);}
+  }
+ }
+ if(found!==nt)throw Error(`トラック数が一致しません: ${found}/${nt}`);
+ await progress('イベントを整理しています...');
+ events.sort((a,b)=>a.tick-b.tick||a.seq-b.seq);
+ let tempos=[{tick:0,v:500000}];
+ for(const e of events){if(e.type!=='tempo')continue;const q=tempos[tempos.length-1];if(q.tick===e.tick)q.v=e.tempo;else tempos.push({tick:e.tick,v:e.tempo});}
+ const bpmLines=[];let lastTick=0,elapsed=0,oldTempo=500000;
+ for(const t of tempos){elapsed+=(t.tick-lastTick)*oldTempo/ppq/1000000;bpmLines.push(elapsed.toFixed(6), (t.tick/ppq).toFixed(6), (60000000/t.v).toString());lastTick=t.tick;oldTempo=t.v;}
+ await progress('ノーツを整理しています...');
+ const active=new Map(),notes=[];let ni=0;
+ for(const e of events){if(e.note===undefined)continue;const k=`${e.ti}_${e.ch}_${e.note}`;
+  if(e.on){if(!active.has(k))active.set(k,[]);active.get(k).push(e);}
+  else{const q=active.get(k);if(q?.length){const a=q.shift();notes.push({start:a.tick,end:e.tick,pitch:a.note,velocity:a.vel,track:a.ti+1});}}
+  ni++;if(ni%8192===0)await progress(`ノーツ処理中... ${ni.toLocaleString()}`);
+ }
+ for(const q of active.values())for(const a of q)notes.push({start:a.tick,end:a.tick,pitch:a.note,velocity:a.vel,track:a.ti+1});
+ notes.sort((a,b)=>a.start-b.start||a.pitch-b.pitch);
+ await progress('TXTを生成しています...');
+ const lines=[];
+ for(let i=0;i<notes.length;i++){const n=notes[i];lines.push('@'+i,(n.start/ppq).toFixed(6),n.pitch,(n.end/ppq).toFixed(6),n.velocity,'@piano','1',n.track);if(i&&i%8192===0)await progress(`TXT生成中... ${i.toLocaleString()}/${notes.length.toLocaleString()}`);}
+ return {notes,tempos,noteText:lines.join('\n'),bpmText:bpmLines.join('\n'),tracks:nt};
+}
+function download(text,name){
+ const blob=new Blob([text],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+ a.href=url;a.download=name;a.className='download';a.textContent='⬇ '+name;$('downloads').appendChild(a);
+ a.addEventListener('click',()=>setTimeout(()=>URL.revokeObjectURL(url),60000),{once:true});
+}
+function preview(label,text){const d=document.createElement('details'),s=document.createElement('summary'),p=document.createElement('pre');s.textContent=label;p.textContent=text;d.append(s,p);$('previews').appendChild(d);}
+run.addEventListener('click',async()=>{
+ if(!selected)return;run.disabled=true;$('downloads').replaceChildren();$('previews').replaceChildren();status.className='status';status.textContent='解析を開始します...';
+ try{
+  const r=await parseMIDI(selected,async msg=>{status.textContent=msg;await yieldUI();});
+  const base=selected.name.replace(/\.(mid|midi)$/i,'');
+  download(r.noteText,base+'_notes.txt');download(r.bpmText,base+'_BPM.txt');
+  status.className='status good';status.textContent=`変換完了\nノーツ数: ${r.notes.length.toLocaleString()}\nBPM変更点: ${r.tempos.length}\nトラック数: ${r.tracks}`;
+  preview('ノーツTXTを確認',r.noteText);preview('BPM TXTを確認',r.bpmText);
+ }catch(e){status.className='status bad';status.textContent='変換エラー: '+(e?.message||String(e));}
+ finally{run.disabled=false;}
+});
+})();
+</script>
+</body></html>
